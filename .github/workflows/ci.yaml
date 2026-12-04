@@ -259,16 +259,8 @@ jobs:
         cargo +$MSRV check --workspace --all-targets
 
   cargo_deny:
-    timeout-minutes: 30
     name: cargo deny
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-      - uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          arguments: --workspace --all-features
-          command: check
-          command-arguments: "-Dwarnings"
+    uses: "n0-computer/workflows/.github/workflows/cargo-deny.yaml@v2"
 
   codespell:
     timeout-minutes: 30
