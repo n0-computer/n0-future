@@ -36,7 +36,65 @@ mod wasm {
     pub struct Sleep {
         deadline: Instant,
         triggered: Option<Flag>,
-        timeout_id: Option<SendWrapper<JsValue>>,
+        timer: Option<Timer>,
+    }
+
+    /// An armed browser timeout that reuses one closure across resets.
+    #[derive(Debug)]
+    struct Timer {
+        closure: Closure<dyn FnMut()>,
+        timeout_id: SendWrapper<JsValue>,
+        /// The deadline this timer is armed to fire at.
+        fire_at: Instant,
+    }
+
+    impl Timer {
+        fn new(triggered: &Flag, deadline: Instant) -> Self {
+            let closure = Closure::new({
+                let triggered = triggered.clone();
+                move || triggered.signal()
+            });
+            let timeout_id = arm_timeout(&closure, deadline);
+            Self {
+                closure,
+                timeout_id: SendWrapper::new(timeout_id),
+                fire_at: deadline,
+            }
+        }
+
+        /// Re-arms the timeout for `deadline`, reusing the existing closure.
+        fn arm(&mut self, deadline: Instant) {
+            if self.timeout_id.valid() {
+                clear_timeout(self.timeout_id.as_ref().clone()).ok();
+            }
+            let timeout_id = arm_timeout(&self.closure, deadline);
+            self.timeout_id = SendWrapper::new(timeout_id);
+            self.fire_at = deadline;
+        }
+    }
+
+    impl Drop for Timer {
+        fn drop(&mut self) {
+            if self.timeout_id.valid() {
+                clear_timeout(self.timeout_id.as_ref().clone()).ok();
+            }
+        }
+    }
+
+    fn arm_timeout(closure: &Closure<dyn FnMut()>, deadline: Instant) -> JsValue {
+        let delay = timeout_millis(deadline.saturating_duration_since(Instant::now()));
+        let callback = closure.as_ref().unchecked_ref::<js_sys::Function>().clone();
+        set_timeout(callback, delay).expect("missing setTimeout function on globalThis")
+    }
+
+    /// Rounds `duration` up to whole milliseconds and clamps it to the maximum
+    /// delay supported by `setTimeout`.
+    fn timeout_millis(duration: Duration) -> i32 {
+        let mut millis = duration.as_millis();
+        if duration.subsec_nanos() % 1_000_000 != 0 {
+            millis += 1;
+        }
+        millis.min(i32::MAX as u128) as i32
     }
 
     /// Sleeps for given duration
@@ -48,7 +106,7 @@ mod wasm {
         }
         let now = Instant::now();
         if let Some(deadline) = now.checked_add(duration) {
-            sleep_impl(duration, deadline)
+            sleep_impl(deadline)
         } else {
             sleep_forever()
         }
@@ -56,31 +114,16 @@ mod wasm {
 
     /// Sleeps until given deadline
     pub fn sleep_until(deadline: Instant) -> Sleep {
-        let now = Instant::now();
-        let duration = deadline.duration_since(now);
-        sleep_impl(duration, deadline)
+        sleep_impl(deadline)
     }
 
-    fn sleep_impl(duration: Duration, deadline: Instant) -> Sleep {
+    fn sleep_impl(deadline: Instant) -> Sleep {
         let triggered = Flag::new();
-
-        let closure = Closure::once({
-            let triggered = triggered.clone();
-            move || triggered.signal()
-        });
-
-        let timeout_id = Some(SendWrapper::new(
-            set_timeout(
-                closure.into_js_value().unchecked_into(),
-                duration.as_millis() as i32,
-            )
-            .expect("missing setTimeout function on globalThis"),
-        ));
-
+        let timer = Timer::new(&triggered, deadline);
         Sleep {
             deadline,
             triggered: Some(triggered),
-            timeout_id,
+            timer: Some(timer),
         }
     }
 
@@ -90,16 +133,33 @@ mod wasm {
         Sleep {
             triggered: None,
             deadline,
-            timeout_id: None,
+            timer: None,
         }
     }
 
     impl Future for Sleep {
         type Output = ();
 
-        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-            match &mut self.triggered {
-                Some(ref mut triggered) => Pin::new(triggered).poll_signaled(cx),
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            let this = self.get_mut();
+            if let Some(triggered) = this.triggered.as_ref() {
+                if triggered.has_triggered() {
+                    if Instant::now() >= this.deadline {
+                        return Poll::Ready(());
+                    }
+
+                    // The timeout fired before the deadline, either because an
+                    // earlier timeout was kept across resets or because of timer
+                    // rounding. Clear the signal and re-arm for the remainder.
+                    triggered.clear();
+                    if let Some(timer) = this.timer.as_mut() {
+                        timer.arm(this.deadline);
+                    }
+                }
+            }
+
+            match this.triggered.as_mut() {
+                Some(triggered) => Pin::new(triggered).poll_signaled(cx),
                 None => Poll::Pending,
             }
         }
@@ -107,12 +167,8 @@ mod wasm {
 
     impl Drop for Sleep {
         fn drop(&mut self) {
-            if let Some(timeout_id) = self.timeout_id.as_ref() {
-                // If not, then in the worst case we're leaking a timeout
-                if timeout_id.valid() {
-                    clear_timeout(timeout_id.as_ref().clone()).ok();
-                }
-            }
+            // Dropping the timer clears the timeout and frees the closure.
+            self.timer = None;
         }
     }
 
@@ -125,7 +181,10 @@ mod wasm {
         /// Returns whether the sleep has reached its deadline
         /// (and the scheduler has handled the sleep's timer).
         pub fn is_elapsed(&self) -> bool {
-            self.triggered.as_ref().map_or(false, Flag::has_triggered)
+            self.triggered
+                .as_ref()
+                .is_some_and(|triggered| triggered.has_triggered())
+                && Instant::now() >= self.deadline
         }
 
         /// Resets this sleep's deadline to given instant.
@@ -133,46 +192,53 @@ mod wasm {
         /// Also works with sleeps that have already reached their deadline
         /// in the past.
         pub fn reset(mut self: Pin<&mut Self>, deadline: Instant) {
-            let duration = deadline.duration_since(Instant::now());
-            let triggered = Flag::new();
+            let this = self.as_mut().get_mut();
 
-            let closure = Closure::once({
-                let triggered = triggered.clone();
-                move || triggered.signal()
-            });
+            // Keep an armed timeout if it will fire no later than the new
+            // deadline. Only an earlier deadline replaces the timeout.
+            let has_armed_timeout = this
+                .triggered
+                .as_ref()
+                .is_some_and(|triggered| !triggered.has_triggered());
+            if has_armed_timeout
+                && this
+                    .timer
+                    .as_ref()
+                    .is_some_and(|timer| timer.fire_at <= deadline)
+            {
+                this.deadline = deadline;
+                return;
+            }
 
-            let timeout_id = SendWrapper::new(
-                set_timeout(
-                    closure.into_js_value().unchecked_into(),
-                    duration.as_millis() as i32,
-                )
-                .expect("missing setTimeout function on globalThis"),
-            );
+            if let Some(triggered) = this.triggered.as_ref() {
+                // A previously fired timeout must not immediately wake the
+                // sleep after it has been reset to a new deadline.
+                triggered.clear();
+            }
 
-            let mut this = self.as_mut();
-            this.deadline = deadline;
-            this.triggered = Some(triggered);
-            let old_timeout_id = std::mem::replace(&mut this.timeout_id, Some(timeout_id));
-            if let Some(timeout_id) = old_timeout_id {
-                // If not valid, then in the worst case we're leaking a timeout task
-                if timeout_id.valid() {
-                    clear_timeout(timeout_id.as_ref().clone()).ok();
+            match this.timer.as_mut() {
+                Some(timer) => {
+                    // Reuse the existing closure and replace the timeout.
+                    timer.arm(deadline);
+                }
+                None => {
+                    let triggered = Flag::new();
+                    let timer = Timer::new(&triggered, deadline);
+                    this.triggered = Some(triggered);
+                    this.timer = Some(timer);
                 }
             }
+
+            this.deadline = deadline;
         }
 
         /// Resets this sleep to never wake up again (unless reset to a different timeout).
         fn reset_forever(mut self: Pin<&mut Self>) {
-            let mut this = self.as_mut();
+            let this = self.as_mut().get_mut();
             this.deadline = Instant::now() + Duration::from_secs(60 * 60 * 24 * 365 * 10);
             this.triggered = None;
-            let old_timeout_id = std::mem::replace(&mut this.timeout_id, None);
-            if let Some(timeout_id) = old_timeout_id {
-                // If not valid, then in the worst case we're leaking a timeout task
-                if timeout_id.valid() {
-                    clear_timeout(timeout_id.as_ref().clone()).ok();
-                }
-            }
+            // Dropping the timer clears the timeout and frees the closure.
+            this.timer = None;
         }
     }
 
@@ -437,6 +503,10 @@ mod wasm {
             self.0.waker.wake();
         }
 
+        fn clear(&self) {
+            self.0.set.store(false, Relaxed);
+        }
+
         fn poll_signaled(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
             // quick check to avoid registration if already done.
             if self.0.set.load(Relaxed) {
@@ -485,6 +555,114 @@ mod wasm {
         let global_this = js_sys::global();
         let global_scope = global_this.unchecked_ref::<GlobalScope>();
         global_scope.clear_timeout_with_handle(timeout_id)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use wasm_bindgen_test::wasm_bindgen_test;
+
+        use super::*;
+
+        fn poll_once<F: Future>(mut fut: Pin<&mut F>) -> Poll<F::Output> {
+            let waker = std::task::Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            fut.as_mut().poll(&mut cx)
+        }
+
+        #[wasm_bindgen_test]
+        fn reset_reuses_callback_and_drop_releases_it() {
+            let mut sleep = Box::pin(sleep(Duration::from_secs(60)));
+            let callback = sleep
+                .timer
+                .as_ref()
+                .expect("sleep initially has a timer")
+                .closure
+                .as_ref()
+                .clone();
+
+            for i in 0..1000 {
+                sleep
+                    .as_mut()
+                    .reset(Instant::now() + Duration::from_secs(120 + i));
+                let current = sleep
+                    .timer
+                    .as_ref()
+                    .expect("sleep still has a timer")
+                    .closure
+                    .as_ref();
+                assert_eq!(current, &callback);
+            }
+
+            // Force a timeout replacement too: fire the callback, then reset to
+            // an earlier deadline. The closure must still be the same one.
+            let js_callback: &js_sys::Function = callback.unchecked_ref();
+            js_callback
+                .call0(&JsValue::UNDEFINED)
+                .expect("callback is alive before drop");
+            sleep
+                .as_mut()
+                .reset(Instant::now() + Duration::from_secs(30));
+            assert_eq!(sleep.timer.as_ref().unwrap().closure.as_ref(), &callback);
+            sleep
+                .as_mut()
+                .reset(Instant::now() + Duration::from_secs(5));
+            assert_eq!(sleep.timer.as_ref().unwrap().closure.as_ref(), &callback);
+
+            drop(sleep);
+
+            assert!(js_callback.call0(&JsValue::UNDEFINED).is_err());
+        }
+
+        #[wasm_bindgen_test]
+        async fn deadlines_and_rearming_remain_observable() {
+            let mut sleep = Box::pin(sleep(Duration::from_millis(20)));
+            let initial_deadline = sleep.deadline();
+            assert!(!sleep.is_elapsed());
+
+            // Extending the deadline keeps the already armed timeout. When that
+            // timeout fires early, the sleep stays pending and re-arms for the
+            // remainder instead of completing.
+            let later_deadline = Instant::now() + Duration::from_millis(300);
+            assert!(later_deadline > initial_deadline);
+            sleep.as_mut().reset(later_deadline);
+            assert_eq!(sleep.deadline(), later_deadline);
+
+            crate::time::sleep(Duration::from_millis(60)).await;
+            assert!(!sleep.is_elapsed());
+            assert!(matches!(poll_once(sleep.as_mut()), Poll::Pending));
+
+            // Awaiting now completes at the later deadline after re-arming.
+            sleep.as_mut().await;
+            assert_eq!(sleep.deadline(), later_deadline);
+            assert!(sleep.is_elapsed());
+
+            // An earlier deadline replaces the timeout and elapses normally.
+            let earlier_deadline = Instant::now() + Duration::from_millis(10);
+            sleep.as_mut().reset(earlier_deadline);
+            assert_eq!(sleep.deadline(), earlier_deadline);
+            assert!(!sleep.is_elapsed());
+            sleep.as_mut().await;
+            assert!(sleep.is_elapsed());
+
+            // reset_forever disarms the timeout and moves the deadline far out.
+            sleep.as_mut().reset_forever();
+            assert!(sleep.triggered.is_none());
+            assert!(sleep.timer.is_none());
+            assert!(
+                sleep.deadline() > Instant::now() + Duration::from_secs(60 * 60 * 24 * 365 * 5)
+            );
+            assert!(!sleep.is_elapsed());
+            assert!(matches!(poll_once(sleep.as_mut()), Poll::Pending));
+
+            // Re-arming after reset_forever works again.
+            let rearm_deadline = Instant::now() + Duration::from_millis(10);
+            sleep.as_mut().reset(rearm_deadline);
+            assert_eq!(sleep.deadline(), rearm_deadline);
+            assert!(sleep.timer.is_some());
+            assert!(!sleep.is_elapsed());
+            sleep.as_mut().await;
+            assert!(sleep.is_elapsed());
+        }
     }
 }
 
